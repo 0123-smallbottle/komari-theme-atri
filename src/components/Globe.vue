@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { geoDistance, geoGraticule10, geoInterpolate, geoOrthographic, geoPath, type GeoPermissibleObjects } from 'd3-geo'
 import { feature, mesh } from 'topojson-client'
 import worldUrl from 'world-atlas/countries-110m.json?url'
@@ -282,29 +282,79 @@ function drawSurface(ctx: CanvasRenderingContext2D, c: ReturnType<typeof palette
   ctx.stroke()
 }
 
-// Sample at most 15 great circles when the data changes. Only projection
-// and horizon clipping depend on the current rotation.
-const ROUTE_STEPS = 48
-const routes = computed(() => {
-  const pts = props.points
-  const paths = []
-  let pairs = 0
-  for (let i = 0; i < pts.length && pairs < 15; i++) {
-    for (let j = i + 1; j < pts.length && pairs < 15; j++, pairs++) {
-      const a: [number, number] = [pts[i].lon, pts[i].lat]
-      const b: [number, number] = [pts[j].lon, pts[j].lat]
-      const distance = geoDistance(a, b)
-      if (distance < 0.01) continue
-      const interpolate = geoInterpolate(a, b)
-      const lift = Math.min(0.32, 0.06 + distance * 0.22)
-      paths.push(Array.from({ length: ROUTE_STEPS + 1 }, (_, k) => ({
-        ll: interpolate(k / ROUTE_STEPS),
-        height: 1 + lift * Math.sin((Math.PI * k) / ROUTE_STEPS),
-      })))
+type VisiblePin = { p: GlobePoint; x: number; y: number; a: number }
+const MAX_ROUTES = 15
+
+function makeRoute(from: GlobePoint, to: GlobePoint) {
+  const a: [number, number] = [from.lon, from.lat]
+  const b: [number, number] = [to.lon, to.lat]
+  return {
+    from: from.key,
+    to: to.key,
+    line: { type: 'LineString' as const, coordinates: [a, b] },
+    interpolate: geoInterpolate(a, b),
+    phase: Math.abs(hash(from.key + '/' + to.key)) % 1,
+  }
+}
+
+let routes: ReturnType<typeof makeRoute>[] = []
+let routePins: GlobePoint[] = []
+
+function updateRoutes(pins: VisiblePin[], opacity: Map<string, number>) {
+  if (pins.length === routePins.length && pins.every(({ p }, i) => p === routePins[i])) return
+  routePins = pins.map(({ p }) => p)
+  // Keep existing connections when a new city appears at the horizon.
+  routes = routes.filter(({ from, to }) => opacity.has(from) && opacity.has(to))
+  for (let i = 0; i < pins.length && routes.length < MAX_ROUTES; i++) {
+    const from = pins[i].p
+    for (let j = i + 1; j < pins.length && routes.length < MAX_ROUTES; j++) {
+      const to = pins[j].p
+      if (routes.some((route) =>
+        (route.from === from.key && route.to === to.key) || (route.from === to.key && route.to === from.key)
+      )) continue
+      if (geoDistance([from.lon, from.lat], [to.lon, to.lat]) < 0.01) continue
+      routes.push(makeRoute(from, to))
     }
   }
-  return paths
-})
+}
+
+function drawRoutes(ctx: CanvasRenderingContext2D, now: number, c: ReturnType<typeof palette>, pins: VisiblePin[]) {
+  const opacity = new Map(pins.map(({ p, a }) => [p.key, a]))
+  updateRoutes(pins, opacity)
+  const { cx, cy, r } = geom()
+  const path = geoPath(proj, ctx)
+  ctx.save()
+  // Keep the stroke and moving dots inside the globe's outline.
+  ctx.beginPath()
+  ctx.arc(cx, cy, Math.max(0, r - 1.5), 0, TAU)
+  ctx.clip()
+  ctx.lineDashOffset = -now * 0.03
+  for (const { from, to, line, interpolate, phase } of routes) {
+    const alpha = Math.min(opacity.get(from) ?? 0, opacity.get(to) ?? 0)
+    if (!alpha) continue
+    ctx.globalAlpha = alpha
+    ctx.setLineDash([7, 7])
+    ctx.beginPath()
+    path(line)
+    ctx.lineWidth = 5
+    ctx.strokeStyle = c.ink
+    ctx.stroke()
+    ctx.lineWidth = 2.6
+    ctx.strokeStyle = c.route
+    ctx.stroke()
+
+    const [x, y] = proj(interpolate((now / 2600 + phase) % 1))!
+    ctx.setLineDash([])
+    ctx.beginPath()
+    ctx.arc(x, y, 4, 0, TAU)
+    ctx.fillStyle = '#fff'
+    ctx.fill()
+    ctx.lineWidth = 2
+    ctx.strokeStyle = c.ink
+    ctx.stroke()
+  }
+  ctx.restore()
+}
 
 function draw(now: number) {
   const ctx = canvas.value?.getContext('2d')
@@ -317,53 +367,9 @@ function draw(now: number) {
   drawCrab(ctx, cx, cy, r, false, now, c.ink)
   drawSurface(ctx, c)
 
-  const pts = props.points
-  if (props.routes) {
-    routes.value.forEach((samples, idx) => {
-      const xy = samples.map(({ ll, height }) => {
-        if (geoDistance(ll, center) > HALF - 0.02) return null
-        const [x, y] = proj(ll)!
-        return [cx + (x - cx) * height, cy + (y - cy) * height]
-      })
-      const stroke = (w: number, col: string) => {
-        ctx.beginPath()
-        let pen = false
-        for (const p of xy) {
-          if (!p) {
-            pen = false
-            continue
-          }
-          if (pen) ctx.lineTo(p[0], p[1])
-          else ctx.moveTo(p[0], p[1])
-          pen = true
-        }
-        ctx.lineWidth = w
-        ctx.strokeStyle = col
-        ctx.stroke()
-      }
-      ctx.save()
-      ctx.setLineDash([7, 7])
-      ctx.lineDashOffset = -now * 0.03
-      stroke(5, c.ink)
-      stroke(2.6, c.route)
-      ctx.restore()
-      const ph = ((now / 2600 + idx * 0.37) % 1) * ROUTE_STEPS
-      const p = xy[Math.round(ph)]
-      if (p) {
-        ctx.beginPath()
-        ctx.arc(p[0], p[1], 4, 0, TAU)
-        ctx.fillStyle = '#fff'
-        ctx.fill()
-        ctx.lineWidth = 2
-        ctx.strokeStyle = c.ink
-        ctx.stroke()
-      }
-    })
-  }
-
-  // pins
-  const vis: { p: GlobePoint; x: number; y: number; a: number }[] = []
-  for (const p of pts) {
+  // Both endpoints must be visible. Fade each route with its dimmer pin.
+  const vis: VisiblePin[] = []
+  for (const p of props.points) {
     const ll: [number, number] = [p.lon, p.lat]
     const d = geoDistance(ll, center)
     if (d > HALF - 0.05) continue
@@ -371,8 +377,13 @@ function draw(now: number) {
     const [x, y] = proj(ll)!
     vis.push({ p, x, y, a })
   }
+  if (props.routes && vis.length > 1) {
+    drawRoutes(ctx, now, c, vis)
+  }
+
   screenPins = []
   const showLabels = vis.length <= 8
+  const labels: { left: number; right: number; y: number }[] = []
   ctx.font = '600 12px Fredoka, "Microsoft YaHei UI", "PingFang SC", sans-serif'
   for (const { p, x, y, a } of vis) {
     const anyOn = p.nodes.some((n) => n.online)
@@ -417,13 +428,23 @@ function draw(now: number) {
       ctx.fillText(String(p.nodes.length), bx, by + 0.5)
       ctx.font = '600 12px Fredoka, "Microsoft YaHei UI", "PingFang SC", sans-serif'
     }
+    screenPins.push({ p, x, y: y - bob - 18 * s })
     if (showLabels || isHover) {
       const text = p.label
       const tw = Math.min(ctx.measureText(text).width, size * 0.38)
-      const right = x + 14 * s
-      const lx = right + tw + 16 <= size ? right : Math.max(2, x - 28 * s - tw)
       const ly = Math.max(12, y - bob - 19 * s)
-      roundRect(ctx, lx, ly - 10, tw + 14, 20, 10)
+      const w = tw + 14
+      const lx = [x + 14 * s, x - 14 * s - w].find((left) => {
+        const right = left + w
+        if (left < 2 || right > size - 2) return false
+        if (labels.some((l) => Math.abs(l.y - ly) < 23 && left < l.right + 3 && right > l.left - 3)) return false
+        return !vis.some((pin) =>
+          pin.p !== p && pin.x > left - 12 && pin.x < right + 18 && pin.y > ly - 12 && pin.y < ly + 48
+        )
+      })
+      if (lx === undefined) continue
+      labels.push({ left: lx, right: lx + w, y: ly })
+      roundRect(ctx, lx, ly - 10, w, 20, 10)
       ctx.fillStyle = c.label
       ctx.fill()
       ctx.lineWidth = 2
@@ -434,7 +455,6 @@ function draw(now: number) {
       ctx.textBaseline = 'middle'
       ctx.fillText(text, lx + 7, ly + 0.5, tw)
     }
-    screenPins.push({ p, x, y: y - bob - 18 * s })
   }
   ctx.globalAlpha = 1
   if (hover.value) {
